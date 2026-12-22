@@ -1,0 +1,12 @@
+# Dataset and cached features (download the data yourself, see README)
+/data/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# Local run logs
+*.log
