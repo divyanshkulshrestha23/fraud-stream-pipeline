@@ -1,5 +1,7 @@
-numpy>=2.0
-pandas>=2.2
-scikit-learn>=1.5
-joblib>=1.4
-pytest>=8.0
+# The saved model is a scikit-learn pickle, so these are pinned to the versions it was trained with.
+numpy==2.5.3
+scikit-learn==1.9.1
+joblib==1.6.0
+pandas==3.0.5
+redis==8.2.1
+google-cloud-pubsub==2.44.1

@@ -1,0 +1,48 @@
+# Local streaming pipeline: Pub/Sub emulator + Redis + scorer, and a replayer to run on demand.
+#
+#   docker compose up --build -d                 # start emulator, Redis and the scorer
+#   docker compose run --rm replayer             # stream one day of test data through it
+#   docker compose run --rm reader alerts        # print the alerts it raised
+#   docker compose logs -f scorer                # one JSON line per scored transaction
+#   docker compose down
+#
+# Needs data/fraudTest.csv (see README). Nothing here calls Google Cloud.
+
+x-pipeline-env: &pipeline-env
+  PUBSUB_EMULATOR_HOST: pubsub:8085
+  PUBSUB_PROJECT: local-project
+  REDIS_URL: redis://redis:6379/0
+
+services:
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+
+  pubsub:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+    command: gcloud beta emulators pubsub start --project=local-project --host-port=0.0.0.0:8085
+    ports: ["8085:8085"]
+
+  scorer:
+    build: .
+    command: python -m pipeline.run_scorer
+    environment: *pipeline-env
+    depends_on: [redis, pubsub]
+    restart: on-failure  # the emulator can take a few seconds to accept connections
+
+  replayer:
+    build: .
+    command: >
+      python -m pipeline.replay --csv data/fraudTest.csv --start 2020-07-01 --end 2020-07-02
+      --speed 3600 --duplicates 0.01 --delays 0.005
+    environment: *pipeline-env
+    volumes: ["./data:/app/data:ro"]
+    depends_on: [scorer]
+    profiles: ["tools"]
+
+  reader:
+    build: .
+    entrypoint: ["python", "-m", "pipeline.read_topic"]
+    environment: *pipeline-env
+    depends_on: [pubsub]
+    profiles: ["tools"]
