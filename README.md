@@ -2,13 +2,15 @@
 
 Real-time card fraud scoring that uses each card's recent history, not just the transaction in front of it.
 
-Work in progress. Done so far: the shared feature code, the offline model, and an ablation that measures what history features add. Next: the streaming pipeline (Pub/Sub, per-card state, scoring, alerts) and a monitoring dashboard.
+Transactions arrive as Pub/Sub messages. A scorer keeps each card's recent history in Redis, scores every transaction with a gradient boosting model, and publishes alerts. It gives the same scores as offline scoring, and stays correct when messages are duplicated, arrive late or are malformed.
+
+Next: a monitoring dashboard (alert rate, score distribution, latency, precision and recall over time) and a latency test.
 
 ## Why history matters
 
 A single transaction says little on its own. Fraud often shows up as a pattern: a burst of transactions on one card, an amount far above what the card usually spends, or a purchase category the card has never used. Those signals only exist if the pipeline remembers each card's recent activity, which is what this project's streaming design is built around.
 
-## Results so far
+## Model results
 
 Each model was trained with and without the history features. Settings were chosen on the validation split; the test split was used only for the numbers below.
 
@@ -22,6 +24,54 @@ Each model was trained with and without the history features. Settings were chos
 History features improved both model types. With gradient boosting, flagging the riskiest 0.5% of transactions catches 96.4% of fraud instead of 84.4%.
 
 The learning rate mattered a lot for gradient boosting: at 0.1 it scored about 0.61 validation PR-AUC with history features, and at 0.05 about 0.98. Every setting tried is recorded in `model/metrics.json`.
+
+## Streaming pipeline
+
+```
+Replayer ──► Pub/Sub "transactions" ──► Scorer ──► Pub/Sub "alerts"
+                                          │  │
+                                 Redis card state   Pub/Sub "dead-letter"
+```
+
+For each message, the scorer (`pipeline/scorer.py`):
+
+1. **Validates it.** Missing fields, non-numbers, booleans, NaN, negative amounts and bad dates go to the dead-letter topic with the reason, and are acknowledged so they are not redelivered forever.
+2. **Reads and updates the card's history in Redis, atomically.** One Lua script (`pipeline/state.py`) checks for a duplicate, reads the card's history before this transaction, and records it. No other worker can interleave for the same card.
+3. **Builds features with the same code training used,** and scores with the saved model.
+4. **Publishes an alert** if the score reaches the threshold, with only the last four digits of the card.
+5. **Logs one JSON line** with the transaction ID, score, alert, duplicate and lateness flags, and latency since publish.
+
+The message is acknowledged only after all of this succeeds. If anything fails (Redis down, alert publish failed), it is not acknowledged and Pub/Sub redelivers it.
+
+### Correctness under real-world mess
+
+| Problem | What happens |
+|---|---|
+| **Duplicate delivery** (Pub/Sub delivers at least once) | The transaction ID is remembered for 7 days. A duplicate gets the facts recorded the first time, so it gets exactly the same features and score, and the card's history is not changed twice. |
+| **Crash after scoring, before acknowledging** | The redelivered message is treated as a duplicate and scored identically. Its alert is published only if it was not published before. |
+| **Late or out-of-order events** | History windows are kept by transaction time (a Redis sorted set), not arrival order, so a late transaction still sees the right hour and day. Up to 10 minutes late is normal; later than that is still scored but flagged `too_late`, because older history is pruned. |
+| **Malformed messages** | Sent to the dead-letter topic with the reason; they never crash the scorer. |
+
+Alerts are at-least-once: if the scorer crashes between publishing an alert and recording it, the alert can be sent twice, with the same transaction ID, so consumers can drop repeats.
+
+Known approximation: a late transaction's lifetime totals (count, average amount, categories seen) include any later transactions that arrived before it, and the transaction that overtook it is scored without it. Pub/Sub ordering keys (one per card) would remove this.
+
+### Verified results
+
+`tests/test_end_to_end.py` replays real test-period data through the whole pipeline, with real Redis, and compares with offline scoring of the same transactions:
+
+| Check (1–7 July 2020, 20,050 transactions) | Result |
+|---|---|
+| Clean replay: scores vs offline scoring | Identical (max difference 0), each transaction scored exactly once |
+| 5% duplicate deliveries (1,032) | Same scores, alerts identical to the clean run (61 of 61) |
+| 5% duplicates + 5% random delays + 20 forced same-card reorderings | Each transaction scored once; 29 late events, all within 10 minutes; 48 scores shifted slightly; alerts identical to the clean run (61 of 61) |
+
+The Redis features were also checked against the training code on random streams with bursts: the largest difference was 2 × 10⁻¹⁵, floating-point rounding.
+
+### Findings
+
+- **The alert threshold doesn't carry over between periods.** It is set on validation scores to flag 0.5% of transactions, but on the test period it flags only 0.30%: precision 99.4%, recall 76.2%, instead of 96.4% recall at a true 0.5%. Fraud is rarer in the test period (0.39% vs 0.62%), so fewer transactions score above a cut-off chosen on the earlier period. A deployed system needs to monitor its alert rate and recalibrate the threshold.
+- **Scoring one message at a time is dominated by the model call.** Per message: parsing 0.06 ms, Redis 0.21 ms, features and model 2.2 ms. The same model scores a batch of 500 rows at 0.016 ms per row, so micro-batching messages would make scoring much faster.
 
 ## Features
 
@@ -48,17 +98,38 @@ The data is not committed. Download `fraudTrain.csv` and `fraudTest.csv` into `d
 
 ## Running
 
+**Train and test:**
+
 ```bash
-pip install -r requirements.txt
-python model/train.py   # about 4 minutes; writes model/model.joblib and model/metrics.json
-pytest
+pip install -r requirements-dev.txt
+python model/train.py   # about 5 minutes; writes model/model.joblib and model/metrics.json
+pytest                  # end-to-end tests are skipped if data/ is empty
+REDIS_URL=redis://localhost:6379/15 pytest tests/test_end_to_end.py -s   # a week of data against real Redis (clears that database)
 ```
+
+**Run the pipeline locally with Docker Compose** (Pub/Sub emulator + Redis + scorer; no Google Cloud account needed):
+
+```bash
+docker compose up --build -d          # emulator, Redis and the scorer
+docker compose run --rm replayer      # stream 1 July 2020 at 3600x, with 1% duplicates and 0.5% delays
+docker compose run --rm reader alerts # print the alerts raised
+docker compose logs -f scorer         # one JSON line per transaction
+docker compose down
+```
+
+The replayer's options (`python -m pipeline.replay --help`) set the date range, speed, and duplicate and delay rates.
 
 ## Layout
 
 ```
-pipeline/features.py   shared feature code (static + per-card history)
-model/train.py         offline training, settings search and ablation
-model/metrics.json     all results, including every setting tried
-tests/                 feature tests
+pipeline/features.py    shared feature code (static + per-card history)
+pipeline/state.py       per-card history in Redis (atomic Lua script, duplicates, late events)
+pipeline/scorer.py      validates, scores and alerts on one message
+pipeline/broker.py      Pub/Sub wrapper and an in-memory stand-in for tests
+pipeline/replay.py      replays the dataset as a stream, with duplicates and delays
+pipeline/run_scorer.py  runs the scorer against Pub/Sub and Redis
+model/train.py          offline training, settings search, ablation, alert threshold
+model/metrics.json      all results, including every setting tried
+tests/                  feature, state, scorer, replay and end-to-end tests
+docker-compose.yml      local pipeline
 ```
