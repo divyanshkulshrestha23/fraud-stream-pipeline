@@ -1,6 +1,16 @@
 {
   "chosen_model": "gradient_boosting/static_plus_history",
   "chosen_by": "highest validation PR-AUC",
+  "alert_threshold": {
+    "value": 0.990836216573027,
+    "target_alert_rate": 0.005,
+    "set_on": "validation scores",
+    "on_test": {
+      "alert_rate": 0.00296,
+      "precision": 0.9939,
+      "recall": 0.7622
+    }
+  },
   "splits": {
     "fit": {
       "rows": 924850,

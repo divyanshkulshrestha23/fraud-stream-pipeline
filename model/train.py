@@ -45,6 +45,7 @@ DATA = ROOT / "data"
 MODEL_DIR = ROOT / "model"
 VALIDATION_START = "2020-01-01 00:00:00"
 ALERT_RATES = (0.005, 0.01, 0.02)
+DEFAULT_ALERT_RATE = 0.005  # the served threshold flags about this share of transactions
 SEED = 0
 
 COLUMNS = [
@@ -193,19 +194,41 @@ def main() -> None:
                 "validation": evaluate(y_val, val_scores),
                 "test": evaluate(y[is_test], model.predict_proba(X[is_test][:, idx])[:, 1]),
             }
-            fitted[key] = (model, set_name)
+            fitted[key] = (model, set_name, val_scores)
             print(f"  -> {key}: kept {params}, test PR-AUC {results[key]['test']['pr_auc']}")
 
     best = max(results, key=lambda k: results[k]["validation"]["pr_auc"])
-    model, set_name = fitted[best]
+    model, set_name, val_scores = fitted[best]
+    # The alert threshold is set on validation scores, never on the test split:
+    # the score above which the riskiest DEFAULT_ALERT_RATE of validation falls.
+    threshold = float(np.quantile(val_scores, 1 - DEFAULT_ALERT_RATE))
+    idx = feature_sets[set_name]
+    test_flagged = model.predict_proba(X[is_test][:, idx])[:, 1] >= threshold
+    y_test = y[is_test]
+    threshold_on_test = {
+        "alert_rate": round(float(test_flagged.mean()), 5),
+        "precision": round(float(y_test[test_flagged].mean()), 4) if test_flagged.any() else 0.0,
+        "recall": round(float(test_flagged[y_test == 1].mean()), 4),
+    }
     joblib.dump(
-        {"model": model, "features": [FEATURE_NAMES[i] for i in feature_sets[set_name]]},
+        {
+            "model": model,
+            "features": [FEATURE_NAMES[i] for i in idx],
+            "threshold": threshold,
+            "alert_rate": DEFAULT_ALERT_RATE,
+        },
         MODEL_DIR / "model.joblib",
     )
 
     metrics = {
         "chosen_model": best,
         "chosen_by": "highest validation PR-AUC",
+        "alert_threshold": {
+            "value": threshold,
+            "target_alert_rate": DEFAULT_ALERT_RATE,
+            "set_on": "validation scores",
+            "on_test": threshold_on_test,
+        },
         "splits": {
             name: {
                 "rows": int(mask.sum()),
