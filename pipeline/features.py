@@ -133,8 +133,47 @@ def static_features(t: Transaction) -> list[float]:
     return feats
 
 
+@dataclass(frozen=True)
+class HistoryStats:
+    """Raw facts about a card's earlier transactions, before any transformation.
+
+    Both the in-memory CardState and the Redis store (pipeline/state.py) produce
+    these, and `history_features` turns them into features, so the two can only
+    differ if the raw facts differ.
+    """
+
+    count: int  # earlier transactions on the card
+    amt_total: float  # their total amount
+    prev_ts: float | None  # time of the latest earlier transaction
+    txns_1h: int  # earlier transactions in the hour up to this one
+    txns_24h: int  # earlier transactions in the day up to this one
+    amt_24h: float  # their total amount in that day
+    category_seen: bool  # has the card used this category before
+
+
+def history_features(stats: HistoryStats, t: Transaction) -> list[float]:
+    if stats.count == 0:
+        return [0.0, 0.0, math.log1p(NO_HISTORY_GAP), 0.0, 0.0, 0.0, 0.0, 0.0]
+    mean_amt = stats.amt_total / stats.count
+    gap = max(t.ts - stats.prev_ts, 0.0) if stats.prev_ts is not None else NO_HISTORY_GAP
+    return [
+        1.0,
+        math.log1p(stats.count),
+        math.log1p(gap),
+        float(stats.txns_1h),
+        float(stats.txns_24h),
+        math.log1p(stats.amt_24h),
+        math.log((t.amt + 1.0) / (mean_amt + 1.0)),
+        0.0 if stats.category_seen else 1.0,
+    ]
+
+
 class CardState:
-    """What we remember about one card: its last day of transactions and totals."""
+    """What we remember about one card: its last day of transactions and totals.
+
+    Assumes transactions arrive in time order (true when training offline).
+    The streaming store in pipeline/state.py also handles late arrivals.
+    """
 
     __slots__ = ("recent", "count", "amt_total", "last_ts", "categories")
 
@@ -145,34 +184,29 @@ class CardState:
         self.last_ts: float | None = None
         self.categories: set[str] = set()
 
-    def features(self, t: Transaction) -> list[float]:
-        """History features for `t`, using only transactions before it."""
+    def stats(self, t: Transaction) -> HistoryStats:
+        """Facts about the card's transactions before `t`."""
         # Drop transactions older than 24h before this one.
         while self.recent and self.recent[0][0] < t.ts - DAY:
             self.recent.popleft()
-
-        if self.count == 0:
-            return [0.0, 0.0, math.log1p(NO_HISTORY_GAP), 0.0, 0.0, 0.0, 0.0, 0.0]
-
         last_1h = 0
         for ts, _ in reversed(self.recent):
             if ts < t.ts - HOUR:
                 break
             last_1h += 1
-        sum_24h = sum(a for _, a in self.recent)
-        mean_amt = self.amt_total / self.count
-        gap = max(t.ts - self.last_ts, 0.0)
+        return HistoryStats(
+            count=self.count,
+            amt_total=self.amt_total,
+            prev_ts=self.last_ts,
+            txns_1h=last_1h,
+            txns_24h=len(self.recent),
+            amt_24h=sum(a for _, a in self.recent),
+            category_seen=t.category in self.categories,
+        )
 
-        return [
-            1.0,
-            math.log1p(self.count),
-            math.log1p(gap),
-            float(last_1h),
-            float(len(self.recent)),
-            math.log1p(sum_24h),
-            math.log((t.amt + 1.0) / (mean_amt + 1.0)),
-            0.0 if t.category in self.categories else 1.0,
-        ]
+    def features(self, t: Transaction) -> list[float]:
+        """History features for `t`, using only transactions before it."""
+        return history_features(self.stats(t), t)
 
     def add(self, t: Transaction) -> None:
         self.recent.append((t.ts, t.amt))
