@@ -1,10 +1,14 @@
 # Fraud Stream Pipeline
 
+[![tests](https://github.com/divyanshkulshrestha23/fraud-stream-pipeline/actions/workflows/tests.yml/badge.svg)](https://github.com/divyanshkulshrestha23/fraud-stream-pipeline/actions/workflows/tests.yml)
+
 Real-time card fraud scoring that uses each card's recent history, not just the transaction in front of it.
 
 Transactions arrive as Pub/Sub messages. A scorer keeps each card's recent history in Redis, scores every transaction with a gradient boosting model, and publishes alerts. It gives the same scores as offline scoring, and stays correct when messages are duplicated, arrive late or are malformed.
 
-Next: a monitoring dashboard (alert rate, score distribution, latency, precision and recall over time) and a latency test.
+- **History features catch more fraud:** at a 0.5% alert rate, 96.4% of fraud caught instead of 84.4% (test PR-AUC 0.969 vs 0.861).
+- **The stream matches offline scoring exactly:** identical scores on a week of data (20,050 transactions), each scored exactly once.
+- **Correct under real-world mess:** with 5% duplicate and 5% delayed messages, alerts were identical to a clean run.
 
 ## Why history matters
 
@@ -154,3 +158,9 @@ model/metrics.json      all results, including every setting tried
 tests/                  feature, state, scorer, replay and end-to-end tests
 docker-compose.yml      local pipeline
 ```
+
+## Roadmap
+
+- Score messages in small batches (the model call is 2.2 ms of the 2.5 ms per message).
+- A latency and throughput test, before and after batching.
+- A monitoring dashboard: alert rate, score distribution, latency, and precision and recall over time, including threshold drift.
