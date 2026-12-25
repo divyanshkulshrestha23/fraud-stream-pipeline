@@ -66,6 +66,8 @@ Known approximation: a late transaction's lifetime totals (count, average amount
 | 5% duplicate deliveries (1,032) | Same scores, alerts identical to the clean run (61 of 61) |
 | 5% duplicates + 5% random delays + 20 forced same-card reorderings | Each transaction scored once; 29 late events, all within 10 minutes; 48 scores shifted slightly; alerts identical to the clean run (61 of 61) |
 
+A live run on the Pub/Sub emulator with Redis (1 July 2020, 1,854 transactions with 1% duplicates and 0.5% delays) scored all 1,874 messages, detected all 20 duplicates and sent nothing to the dead-letter topic.
+
 The Redis features were also checked against the training code on random streams with bursts: the largest difference was 2 × 10⁻¹⁵, floating-point rounding.
 
 ### Findings
@@ -115,6 +117,25 @@ docker compose run --rm replayer      # stream 1 July 2020 at 3600x, with 1% dup
 docker compose run --rm reader alerts # print the alerts raised
 docker compose logs -f scorer         # one JSON line per transaction
 docker compose down
+```
+
+The emulator image is about 450 MB; if pulling it is slow, run the same pipeline without Compose.
+
+**Run without Docker Compose** (for example in Cloud Shell, which has the Pub/Sub emulator and Docker for Redis):
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+export PUBSUB_EMULATOR_HOST=localhost:8085 PUBSUB_PROJECT=local-project REDIS_URL=redis://localhost:6379/0
+
+nohup gcloud beta emulators pubsub start --project=local-project --host-port=localhost:8085 > emulator.log 2>&1 &
+docker run -d --name redis -p 6379:6379 redis:7-alpine
+nohup python -m pipeline.run_scorer > scorer.log 2>&1 &
+
+python -m pipeline.replay --start 2020-07-01 --end 2020-07-02 --speed 3600 --duplicates 0.01 --delays 0.005
+python -m pipeline.read_topic alerts
+tail scorer.log
+
+pkill -f run_scorer; pkill -f cloud-pubsub-emulator; docker rm -f redis   # stop everything
 ```
 
 The replayer's options (`python -m pipeline.replay --help`) set the date range, speed, and duplicate and delay rates.
