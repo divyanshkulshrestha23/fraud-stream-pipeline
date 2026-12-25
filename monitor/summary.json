@@ -1,0 +1,29 @@
+{
+  "test_period": [
+    "2020-06-21",
+    "2020-12-31"
+  ],
+  "transactions": 555719,
+  "frauds": 2145,
+  "stream_test_pr_auc": 0.9692,
+  "target_alert_rate": 0.005,
+  "drift_rule": "7-day alert rate outside 0.375%-0.625%",
+  "batch_ms_overall": {
+    "p50": 17.19,
+    "p95": 25.58,
+    "p99": 29.94
+  },
+  "fixed_threshold": {
+    "alert_rate": 0.00296,
+    "precision": 0.9939,
+    "recall": 0.7622,
+    "days_with_drift_warning": 127,
+    "value": 0.990836216573027
+  },
+  "rolling_threshold": {
+    "alert_rate": 0.00497,
+    "precision": 0.7127,
+    "recall": 0.917,
+    "days_with_drift_warning": 66
+  }
+}
