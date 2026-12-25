@@ -9,6 +9,7 @@ Transactions arrive as Pub/Sub messages. A scorer keeps each card's recent histo
 - **History features catch more fraud:** at a 0.5% alert rate, 96.4% of fraud caught instead of 84.4% (test PR-AUC 0.969 vs 0.861).
 - **The stream matches offline scoring exactly:** identical scores on a week of data (20,050 transactions), each scored exactly once.
 - **Correct under real-world mess:** with 5% duplicate and 5% delayed messages, alerts were identical to a clean run.
+- **Fast:** about 5,400 messages per second per worker with batches of 100, each batch done within 30 ms (p99).
 
 ## Why history matters
 
@@ -67,6 +68,7 @@ Known approximation: a late transaction's lifetime totals (count, average amount
 | Check (1–7 July 2020, 20,050 transactions) | Result |
 |---|---|
 | Clean replay: scores vs offline scoring | Identical (max difference 0), each transaction scored exactly once |
+| Same replay in batches of 100 | Identical to offline scoring, same alerts |
 | 5% duplicate deliveries (1,032) | Same scores, alerts identical to the clean run (61 of 61) |
 | 5% duplicates + 5% random delays + 20 forced same-card reorderings | Each transaction scored once; 29 late events, all within 10 minutes; 48 scores shifted slightly; alerts identical to the clean run (61 of 61) |
 
@@ -77,7 +79,23 @@ The Redis features were also checked against the training code on random streams
 ### Findings
 
 - **The alert threshold doesn't carry over between periods.** It is set on validation scores to flag 0.5% of transactions, but on the test period it flags only 0.30%: precision 99.4%, recall 76.2%, instead of 96.4% recall at a true 0.5%. Fraud is rarer in the test period (0.39% vs 0.62%), so fewer transactions score above a cut-off chosen on the earlier period. A deployed system needs to monitor its alert rate and recalibrate the threshold.
-- **Scoring one message at a time is dominated by the model call.** Per message: parsing 0.06 ms, Redis 0.21 ms, features and model 2.2 ms. The same model scores a batch of 500 rows at 0.016 ms per row, so micro-batching messages would make scoring much faster.
+- **Scoring one message at a time was dominated by the model call** (2.2 ms of about 2.5 ms per message), so the scorer now works in batches. See below.
+
+### Throughput and latency
+
+The scorer pulls up to 100 messages at a time and handles them with one Redis round trip (the per-card scripts are pipelined and still run in order) and one model call. Results are identical to scoring one at a time, and a failed batch is redelivered whole, which the duplicate handling makes safe.
+
+`bench/benchmark.py` scores a week of test data (20,050 transactions) at each batch size, from empty card history, with one worker process on a 2-CPU machine and a local Redis server:
+
+| Batch size | Messages per second | Batch latency p50 | p95 | p99 |
+|---|---|---|---|---|
+| 1 | 240 | 3.9 ms | 5.9 ms | 6.8 ms |
+| 10 | 2,060 | 5.1 ms | 5.7 ms | 6.3 ms |
+| 50 | 4,076 | 11.2 ms | 24.3 ms | 27.2 ms |
+| **100 (default)** | **5,360** | **18.2 ms** | **25.9 ms** | **30.4 ms** |
+| 500 | 7,305 | 69.7 ms | 75.2 ms | 77.1 ms |
+
+Batches of 100 are about 22 times faster than one at a time, and every message in a batch is scored within about 30 ms of the batch starting (p99). At batch 100, each message costs about 0.08 ms in Redis, 0.06 ms in the model, 0.02 ms parsing and 0.01 ms building features. These numbers exclude Pub/Sub delivery: in a deployment, end-to-end latency adds the time a message waits to be pulled.
 
 ## Features
 
@@ -111,6 +129,7 @@ pip install -r requirements-dev.txt
 python model/train.py   # about 5 minutes; writes model/model.joblib and model/metrics.json
 pytest                  # end-to-end tests are skipped if data/ is empty
 REDIS_URL=redis://localhost:6379/15 pytest tests/test_end_to_end.py -s   # a week of data against real Redis (clears that database)
+REDIS_URL=redis://localhost:6379/15 python -m bench.benchmark            # throughput and latency by batch size (clears that database)
 ```
 
 **Run the pipeline locally with Docker Compose** (Pub/Sub emulator + Redis + scorer; no Google Cloud account needed):
@@ -152,7 +171,8 @@ pipeline/state.py       per-card history in Redis (atomic Lua script, duplicates
 pipeline/scorer.py      validates, scores and alerts on one message
 pipeline/broker.py      Pub/Sub wrapper and an in-memory stand-in for tests
 pipeline/replay.py      replays the dataset as a stream, with duplicates and delays
-pipeline/run_scorer.py  runs the scorer against Pub/Sub and Redis
+pipeline/run_scorer.py  runs the scorer against Pub/Sub and Redis (--batch-size, default 100)
+bench/benchmark.py      throughput and latency by batch size; results in bench/results.json
 model/train.py          offline training, settings search, ablation, alert threshold
 model/metrics.json      all results, including every setting tried
 tests/                  feature, state, scorer, replay and end-to-end tests
@@ -161,6 +181,4 @@ docker-compose.yml      local pipeline
 
 ## Roadmap
 
-- Score messages in small batches (the model call is 2.2 ms of the 2.5 ms per message).
-- A latency and throughput test, before and after batching.
 - A monitoring dashboard: alert rate, score distribution, latency, and precision and recall over time, including threshold drift.

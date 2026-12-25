@@ -1,0 +1,52 @@
+{
+  "transactions": 20050,
+  "period": [
+    "2020-07-01",
+    "2020-07-08"
+  ],
+  "results": [
+    {
+      "batch_size": 1,
+      "messages_per_s": 240,
+      "p50_ms": 3.86,
+      "p95_ms": 5.87,
+      "p99_ms": 6.83
+    },
+    {
+      "batch_size": 10,
+      "messages_per_s": 2060,
+      "p50_ms": 5.07,
+      "p95_ms": 5.71,
+      "p99_ms": 6.29
+    },
+    {
+      "batch_size": 50,
+      "messages_per_s": 4076,
+      "p50_ms": 11.2,
+      "p95_ms": 24.26,
+      "p99_ms": 27.23
+    },
+    {
+      "batch_size": 100,
+      "messages_per_s": 5360,
+      "p50_ms": 18.18,
+      "p95_ms": 25.91,
+      "p99_ms": 30.41
+    },
+    {
+      "batch_size": 500,
+      "messages_per_s": 7305,
+      "p50_ms": 69.71,
+      "p95_ms": 75.23,
+      "p99_ms": 77.09
+    }
+  ],
+  "breakdown_batch_size": 100,
+  "breakdown": {
+    "parse_ms_per_message": 0.0242,
+    "redis_ms_per_message": 0.0801,
+    "features_ms_per_message": 0.0068,
+    "model_ms_per_message": 0.0631
+  },
+  "note": "one worker process; excludes Pub/Sub delivery time"
+}
