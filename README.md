@@ -10,6 +10,7 @@ Transactions arrive as Pub/Sub messages. A scorer keeps each card's recent histo
 - **The stream matches offline scoring exactly:** identical scores on a week of data (20,050 transactions), each scored exactly once.
 - **Correct under real-world mess:** with 5% duplicate and 5% delayed messages, alerts were identical to a clean run.
 - **Fast:** about 5,400 messages per second per worker with batches of 100, each batch done within 30 ms (p99).
+- **Monitored:** a dashboard over the six-month test period shows threshold drift, and that a label-free rolling threshold catches 92% of fraud instead of 76%, at the cost of precision when fraud becomes rare.
 
 ## Why history matters
 
@@ -97,6 +98,26 @@ The scorer pulls up to 100 messages at a time and handles them with one Redis ro
 
 Batches of 100 are about 22 times faster than one at a time, and every message in a batch is scored within about 30 ms of the batch starting (p99). At batch 100, each message costs about 0.08 ms in Redis, 0.06 ms in the model, 0.02 ms parsing and 0.01 ms building features. These numbers exclude Pub/Sub delivery: in a deployment, end-to-end latency adds the time a message waits to be pulled.
 
+## Monitoring
+
+`monitor/run_monitoring.py` replays all 1,852,394 transactions (January 2019 to December 2020) through the batched scorer and Redis, so every card has its full history, and reports the test period, which the model never saw. The stream's PR-AUC on the test period is 0.9692, the same as offline training. `monitor/plot.py` draws the dashboard from `monitor/daily_metrics.csv`:
+
+![Monitoring dashboard](docs/monitoring.png)
+
+It compares two ways of setting the alert threshold over the test period (555,719 transactions, 2,145 frauds). A drift warning is raised when the 7-day alert rate is more than 25% away from the 0.5% target.
+
+| Threshold | Alert rate | Recall | Precision | Days with a drift warning |
+|---|---|---|---|---|
+| Fixed: set once on validation scores | 0.30% | 76.2% | 99.4% | 127 of 188 |
+| Rolling: re-set every day from the previous 7 days' scores, no labels needed | 0.50% | 91.7% | 71.3% | 66 of 188 |
+
+What it shows:
+
+- **The fixed threshold runs below target.** Its alert rate stays under 0.5% almost all the time, so it misses about a quarter of fraud, though nearly every alert is real.
+- **The rolling threshold keeps the alert budget but over-alerts when fraud becomes rare.** In December, transactions doubled (139,538) while fraud fell to 0.19% of transactions, against 0.37% to 0.55% in other months. The rolling threshold still flagged 0.5%, and its precision for the month fell to 38%.
+- **Neither is right on its own.** A fixed alert budget suits a fraud team with fixed review capacity; a fixed score cut-off keeps precision stable when the fraud rate changes. A deployed system should watch the alert rate and score distribution live (no labels needed) and recalibrate once fraud labels, such as chargebacks, arrive.
+- **Latency stayed flat:** the daily p95 of batch processing time ranged from 17 to 42 ms; over the whole period, p50 17 ms, p95 26 ms, p99 30 ms per batch of 100.
+
 ## Features
 
 All features are computed by `pipeline/features.py`, which both training and the stream use, so the model sees the same features in both places (no training/serving skew).
@@ -130,6 +151,8 @@ python model/train.py   # about 5 minutes; writes model/model.joblib and model/m
 pytest                  # end-to-end tests are skipped if data/ is empty
 REDIS_URL=redis://localhost:6379/15 pytest tests/test_end_to_end.py -s   # a week of data against real Redis (clears that database)
 REDIS_URL=redis://localhost:6379/15 python -m bench.benchmark            # throughput and latency by batch size (clears that database)
+REDIS_URL=redis://localhost:6379/15 python -m monitor.run_monitoring     # replay everything, daily monitoring metrics (about 6 minutes)
+python -m monitor.plot                                                    # draw docs/monitoring.png
 ```
 
 **Run the pipeline locally with Docker Compose** (Pub/Sub emulator + Redis + scorer; no Google Cloud account needed):
@@ -173,6 +196,7 @@ pipeline/broker.py      Pub/Sub wrapper and an in-memory stand-in for tests
 pipeline/replay.py      replays the dataset as a stream, with duplicates and delays
 pipeline/run_scorer.py  runs the scorer against Pub/Sub and Redis (--batch-size, default 100)
 bench/benchmark.py      throughput and latency by batch size; results in bench/results.json
+monitor/                full replay, daily monitoring metrics, threshold comparison, dashboard chart
 model/train.py          offline training, settings search, ablation, alert threshold
 model/metrics.json      all results, including every setting tried
 tests/                  feature, state, scorer, replay and end-to-end tests
@@ -181,4 +205,6 @@ docker-compose.yml      local pipeline
 
 ## Roadmap
 
-- A monitoring dashboard: alert rate, score distribution, latency, and precision and recall over time, including threshold drift.
+- Recalibrate the threshold with delayed fraud labels, and compare with the label-free rolling threshold.
+- Pub/Sub ordering keys per card, so a card's transactions always arrive in order.
+- Deploy the scorer on Cloud Run or GKE with Memorystore for Redis, and export the monitoring metrics to Cloud Monitoring.
