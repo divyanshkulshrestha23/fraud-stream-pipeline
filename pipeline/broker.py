@@ -65,6 +65,24 @@ class InMemoryBroker:
                 queue.append(msg)  # nacked: redelivered later
         return acked
 
+    def deliver_batches(self, topic: str, handler, batch_size: int = 100, max_attempts: int = 5) -> int:
+        """Like `deliver`, but hands up to `batch_size` messages at a time to
+        `handler(list[Message])`. If it raises, the whole batch is put back."""
+        acked = 0
+        queue = self.queues[topic]
+        while queue:
+            batch = [queue.popleft() for _ in range(min(batch_size, len(queue)))]
+            try:
+                handler(batch)
+                acked += len(batch)
+            except Exception:
+                if max(m.delivery_attempt for m in batch) >= max_attempts:
+                    raise
+                for msg in batch:
+                    msg.delivery_attempt += 1
+                    queue.append(msg)
+        return acked
+
 
 class PubSubBroker:
     """Thin wrapper over google-cloud-pubsub."""
@@ -113,6 +131,40 @@ class PubSubBroker:
         path = self.subscriber.subscription_path(self.project, subscription)
         flow = pubsub_v1.types.FlowControl(max_messages=max_messages)
         return self.subscriber.subscribe(path, callback=ack_after(handler), flow_control=flow)
+
+
+def pull_batches(subscriber, subscription_path: str, handler, batch_size: int = 100,
+                 timeout: float = 10.0, stop=lambda: False, log=None) -> None:
+    """Pull up to `batch_size` messages at a time and pass them to `handler(list[Message])`.
+
+    The whole batch is acknowledged after the handler succeeds. If it raises, every
+    message in the batch is nacked (ack deadline set to 0) and redelivered, and the
+    loop carries on. `subscriber` is a pubsub_v1.SubscriberClient.
+    """
+    from google.api_core.exceptions import DeadlineExceeded
+
+    while not stop():
+        try:
+            response = subscriber.pull(subscription=subscription_path, max_messages=batch_size,
+                                       timeout=timeout)
+        except DeadlineExceeded:
+            continue  # nothing arrived within the timeout
+        received = list(response.received_messages)
+        if not received:
+            continue
+        ack_ids = [r.ack_id for r in received]
+        batch = [Message(r.message.data, dict(r.message.attributes or {}), r.delivery_attempt or 1)
+                 for r in received]
+        try:
+            handler(batch)
+        except Exception as exc:
+            subscriber.modify_ack_deadline(subscription=subscription_path, ack_ids=ack_ids,
+                                           ack_deadline_seconds=0)
+            if log:
+                log.error('{"event": "batch_failed", "messages": %d, "error": "%s"}',
+                          len(batch), type(exc).__name__)
+            continue
+        subscriber.acknowledge(subscription=subscription_path, ack_ids=ack_ids)
 
 
 def ack_after(handler):

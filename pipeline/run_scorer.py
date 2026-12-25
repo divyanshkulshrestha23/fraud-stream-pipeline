@@ -6,11 +6,14 @@ Environment:
     REDIS_URL             e.g. redis://localhost:6379/0
     MODEL_PATH            default model/model.joblib
 
-Usage: python -m pipeline.run_scorer
+Usage:
+    python -m pipeline.run_scorer                  # pull and score up to 100 messages per batch
+    python -m pipeline.run_scorer --batch-size 1   # one message at a time (streaming pull)
 """
 
 from __future__ import annotations
 
+import argparse
 import logging
 import os
 import sys
@@ -19,9 +22,14 @@ import joblib
 
 
 def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--batch-size", type=int, default=100,
+                   help="messages pulled and scored together (1 = one at a time)")
+    args = p.parse_args()
+
     import redis
 
-    from pipeline.broker import ALERTS, DEAD_LETTER, SCORER_SUBSCRIPTION, PubSubBroker
+    from pipeline.broker import ALERTS, DEAD_LETTER, SCORER_SUBSCRIPTION, PubSubBroker, pull_batches
     from pipeline.scorer import Scorer
     from pipeline.state import RedisCardStore
 
@@ -39,16 +47,23 @@ def main() -> None:
         logger=log,
     )
 
-    def handle(msg):
+    def sent_at(msg):
         sent = msg.attributes.get("publish_time")
-        scorer.handle(msg.data, publish_time=float(sent) if sent else None)
+        return float(sent) if sent else None
 
-    log.info('{"event": "scorer_started", "threshold": %s}', scorer.threshold)
-    future = broker.subscribe(SCORER_SUBSCRIPTION, handle)
+    log.info('{"event": "scorer_started", "threshold": %s, "batch_size": %d}',
+             scorer.threshold, args.batch_size)
     try:
-        future.result()
+        if args.batch_size > 1:
+            path = broker.subscriber.subscription_path(broker.project, SCORER_SUBSCRIPTION)
+            pull_batches(broker.subscriber, path,
+                         lambda batch: scorer.handle_batch([(m.data, sent_at(m)) for m in batch]),
+                         batch_size=args.batch_size, log=log)
+        else:
+            future = broker.subscribe(SCORER_SUBSCRIPTION, lambda m: scorer.handle(m.data, sent_at(m)))
+            future.result()
     except KeyboardInterrupt:
-        future.cancel()
+        pass
 
 
 if __name__ == "__main__":

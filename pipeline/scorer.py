@@ -1,6 +1,8 @@
-"""The streaming scorer: one transaction message in, a score (and maybe an alert) out.
+"""The streaming scorer: transaction messages in, scores (and maybe alerts) out.
 
-For each message:
+Messages are handled in batches (`handle_batch`): one Redis round trip and one
+model call per batch, which is much faster than one at a time and gives exactly
+the same results. For each message:
 1. Parse and validate it. A bad message goes to the dead-letter topic with the
    reason, and is acknowledged so it is not redelivered forever.
 2. Read and update the card's history in Redis, atomically (pipeline/state.py).
@@ -98,42 +100,66 @@ class Scorer:
         self.log = logger or logging.getLogger("fraud.scorer")
         self.clock = clock
 
-    def features(self, t: Transaction, stats) -> np.ndarray:
+    def features(self, t: Transaction, stats) -> list[float]:
         full = static_features(t) + history_features(stats, t)
-        return np.asarray([[full[i] for i in self.order]], dtype=np.float32)
+        return [full[i] for i in self.order]
+
+    def _dead_letter(self, data: bytes, exc: BadMessage) -> None:
+        self.publish_dead_letter(json.dumps({
+            "reason": str(exc),
+            "message": data.decode("utf-8", errors="replace")[:2000],
+        }).encode())
+        self.log.warning(json.dumps({"event": "dead_letter", "reason": str(exc)}))
 
     def handle(self, data: bytes, publish_time: float | None = None) -> Result | None:
-        try:
-            t = parse_message(data)
-        except BadMessage as exc:
-            self.publish_dead_letter(json.dumps({
-                "reason": str(exc),
-                "message": data.decode("utf-8", errors="replace")[:2000],
-            }).encode())
-            self.log.warning(json.dumps({"event": "dead_letter", "reason": str(exc)}))
-            return None
+        """Score one message (a batch of one)."""
+        return self.handle_batch([(data, publish_time)])[0]
 
-        rec = self.store.process(t)
-        score = float(self.model.predict_proba(self.features(t, rec.stats))[0, 1])
-        alert = score >= self.threshold
+    def handle_batch(self, items: list[tuple[bytes, float | None]]) -> list[Result | None]:
+        """Score several messages with one Redis round trip and one model call.
 
-        published = False
-        if alert and not self.store.was_alerted(t.trans_num):
-            self.publish_alert(json.dumps({
-                "trans_num": t.trans_num,
-                "card_last4": str(t.card)[-4:],
-                "event_time": t.ts,
-                "score": round(score, 6),
-                "threshold": self.threshold,
-            }).encode())
-            self.store.mark_alerted(t.trans_num)
-            published = True
+        Results come back in input order (None for a dead-lettered message) and are
+        identical to scoring the messages one at a time: Redis runs the per-card
+        scripts in order, and the model scores each row independently. If anything
+        raises, the caller should not acknowledge any message in the batch; every
+        message is then redelivered and handled as a duplicate, so nothing is
+        counted twice. A redelivered bad message is dead-lettered again.
+        """
+        parsed: list[tuple[int, Transaction, float | None]] = []
+        results: list[Result | None] = [None] * len(items)
+        for i, (data, publish_time) in enumerate(items):
+            try:
+                parsed.append((i, parse_message(data), publish_time))
+            except BadMessage as exc:
+                self._dead_letter(data, exc)
+        if not parsed:
+            return results
 
-        latency = None if publish_time is None else round((self.clock() - publish_time) * 1000, 2)
-        result = Result(
-            trans_num=t.trans_num, card_last4=str(t.card)[-4:], event_time=t.ts,
-            score=score, alert=alert, duplicate=rec.duplicate, lateness_s=rec.lateness_s,
-            too_late=rec.too_late, alert_published=published, latency_ms=latency,
-        )
-        self.log.info(json.dumps({"event": "scored", **asdict(result)}))
-        return result
+        recs = self.store.process_many([t for _, t, _ in parsed])
+        X = np.asarray([self.features(t, rec.stats) for (_, t, _), rec in zip(parsed, recs)],
+                       dtype=np.float32)
+        scores = self.model.predict_proba(X)[:, 1]
+
+        for (i, t, publish_time), rec, score in zip(parsed, recs, scores):
+            score = float(score)
+            alert = score >= self.threshold
+            published = False
+            if alert and not self.store.was_alerted(t.trans_num):
+                self.publish_alert(json.dumps({
+                    "trans_num": t.trans_num,
+                    "card_last4": str(t.card)[-4:],
+                    "event_time": t.ts,
+                    "score": round(score, 6),
+                    "threshold": self.threshold,
+                }).encode())
+                self.store.mark_alerted(t.trans_num)
+                published = True
+            latency = None if publish_time is None else round((self.clock() - publish_time) * 1000, 2)
+            result = Result(
+                trans_num=t.trans_num, card_last4=str(t.card)[-4:], event_time=t.ts,
+                score=score, alert=alert, duplicate=rec.duplicate, lateness_s=rec.lateness_s,
+                too_late=rec.too_late, alert_published=published, latency_ms=latency,
+            )
+            self.log.info(json.dumps({"event": "scored", **asdict(result)}))
+            results[i] = result
+        return results

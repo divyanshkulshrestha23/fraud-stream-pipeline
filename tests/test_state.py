@@ -112,3 +112,19 @@ def test_alert_marking_is_once_only(store):
     assert store.mark_alerted("t9")
     assert not store.mark_alerted("t9")
     assert store.was_alerted("t9") and not store.was_alerted("t8")
+
+
+def test_process_many_matches_one_at_a_time():
+    """A pipelined batch must give exactly what separate calls give, in order,
+    including two transactions on one card and a repeat inside the same batch."""
+    stream = random_stream(5, n=600, cards=4, days=1)
+    stream = stream[:300] + [stream[150]] + stream[300:]  # a duplicate inside a batch
+    one = RedisCardStore(fakeredis.FakeRedis(), prefix="one:")
+    many = RedisCardStore(fakeredis.FakeRedis(), prefix="many:")
+    expected = [one.process(t) for t in stream]
+    got = []
+    for i in range(0, len(stream), 64):
+        got.extend(many.process_many(stream[i:i + 64]))
+    assert got == expected
+    assert sum(r.duplicate for r in got) == 1
+    assert many.process_many([]) == []

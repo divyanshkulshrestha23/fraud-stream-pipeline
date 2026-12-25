@@ -139,17 +139,35 @@ class RedisCardStore:
         card = f"{self.prefix}card:{t.card}"
         return [f"{card}:txns", f"{card}:meta", f"{card}:cats", f"{self.prefix}txn:{t.trans_num}"]
 
-    def process(self, t: Transaction) -> Recorded:
-        """Read the card's history before `t` and record `t`, atomically."""
-        duplicate, packed = self._process(
-            keys=self._keys(t),
-            args=[t.trans_num, repr(float(t.ts)), repr(float(t.amt)), t.category,
-                  self.dedupe_ttl, HOUR, DAY, self.retention],
-        )
+    def _args(self, t: Transaction) -> list:
+        return [t.trans_num, repr(float(t.ts)), repr(float(t.amt)), t.category,
+                self.dedupe_ttl, HOUR, DAY, self.retention]
+
+    @staticmethod
+    def _recorded(reply) -> Recorded:
+        duplicate, packed = reply
         if isinstance(packed, bytes):
             packed = packed.decode()
         stats, lateness = unpack(packed)
         return Recorded(stats=stats, duplicate=bool(int(duplicate)), lateness_s=lateness)
+
+    def process(self, t: Transaction) -> Recorded:
+        """Read the card's history before `t` and record `t`, atomically."""
+        return self._recorded(self._process(keys=self._keys(t), args=self._args(t)))
+
+    def process_many(self, transactions: list[Transaction]) -> list[Recorded]:
+        """`process` for several transactions in one round trip to Redis.
+
+        The scripts run one after another, in list order, exactly as separate
+        `process` calls would, so two transactions on the same card in one batch
+        see each other in the right order. Each script is still atomic.
+        """
+        if not transactions:
+            return []
+        pipe = self.client.pipeline(transaction=False)
+        for t in transactions:
+            self._process(keys=self._keys(t), args=self._args(t), client=pipe)
+        return [self._recorded(reply) for reply in pipe.execute()]
 
     def mark_alerted(self, trans_num: str) -> bool:
         """Record that this transaction's alert was published. False if it already was."""

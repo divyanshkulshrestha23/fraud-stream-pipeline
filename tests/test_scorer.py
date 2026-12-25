@@ -24,8 +24,8 @@ class BurstModel:
     """Fake model: the more earlier transactions in the last hour, the higher the score."""
 
     def predict_proba(self, X):
-        p = 1 - math.exp(-0.7 * float(X[0, BURST]))
-        return np.array([[1 - p, p]])
+        p = 1 - np.exp(-0.7 * np.asarray(X[:, BURST], dtype=float))
+        return np.column_stack([1 - p, p])
 
 
 def msg(**changes):
@@ -162,3 +162,77 @@ def test_pubsub_callback_acks_only_after_success():
     with pytest.raises(ConnectionError):
         ack_after(boom)(bad)
     assert bad.nacked and not bad.acked
+
+
+def test_batch_gives_same_results_as_one_at_a_time():
+    messages = burst(6) + [b"broken"] + burst(3) + [msg(trans_num="z1", cc_num="111"), burst(6)[2]]
+    one_sinks, batch_sinks = Sinks(), Sinks()
+    single = make_scorer(one_sinks)
+    one = [single.handle(m) for m in messages]
+    batch = make_scorer(batch_sinks).handle_batch([(m, None) for m in messages])
+    assert batch == one
+    assert batch[6] is None and len(batch_sinks.dead) == 1
+    assert batch_sinks.alerts == one_sinks.alerts
+    assert batch[-1].duplicate and not batch[-1].alert_published
+
+
+def test_failed_batch_is_redelivered_and_alerts_sent_once():
+    sinks = Sinks(fail_first_alert=True)
+    scorer = make_scorer(sinks)
+    broker = InMemoryBroker()
+    for m in burst(4):
+        broker.publish("transactions", m)
+    seen = []
+
+    def handler(batch):
+        seen.append(len(batch))
+        scorer.handle_batch([(m.data, None) for m in batch])
+
+    assert broker.deliver_batches("transactions", handler, batch_size=10) == 4
+    assert seen == [4, 4]  # the first attempt failed and the whole batch came back
+    assert [a["trans_num"] for a in sinks.alerts] == ["b1", "b2", "b3"]
+
+
+class FakeSubscriber:
+    """Stands in for pubsub_v1.SubscriberClient in pull_batches."""
+
+    def __init__(self, batches):
+        self.batches = list(batches)
+        self.acked, self.nacked = [], []
+
+    def pull(self, subscription, max_messages, timeout):
+        from types import SimpleNamespace
+
+        from google.api_core.exceptions import DeadlineExceeded
+
+        item = self.batches.pop(0)
+        if item == "timeout":
+            raise DeadlineExceeded("no messages")
+        return SimpleNamespace(received_messages=[
+            SimpleNamespace(ack_id=f"a{i}", delivery_attempt=1,
+                            message=SimpleNamespace(data=d, attributes={}))
+            for i, d in enumerate(item)
+        ])
+
+    def acknowledge(self, subscription, ack_ids):
+        self.acked.extend(ack_ids)
+
+    def modify_ack_deadline(self, subscription, ack_ids, ack_deadline_seconds):
+        assert ack_deadline_seconds == 0
+        self.nacked.extend(ack_ids)
+
+
+def test_pull_batches_acks_successes_and_nacks_failures():
+    from pipeline.broker import pull_batches
+
+    sub = FakeSubscriber([[b"x", b"y"], "timeout", [], [b"bad"], [b"z"]])
+    handled = []
+
+    def handler(batch):
+        if batch[0].data == b"bad":
+            raise ValueError("boom")
+        handled.append([m.data for m in batch])
+
+    pull_batches(sub, "projects/p/subscriptions/s", handler, stop=lambda: not sub.batches)
+    assert handled == [[b"x", b"y"], [b"z"]]
+    assert sub.acked == ["a0", "a1", "a0"] and sub.nacked == ["a0"]

@@ -66,7 +66,7 @@ def reorder_pairs(records, n=20, within=600):
     return picked  # earlier trans_num -> the later trans_num it is sent after
 
 
-def stream(bundle, records, reorder=None, **faults):
+def stream(bundle, records, reorder=None, batch_size=1, **faults):
     broker = InMemoryBroker()
     if REDIS_URL:
         import redis
@@ -99,7 +99,14 @@ def stream(bundle, records, reorder=None, **faults):
     for item in schedule:
         broker.publish("transactions", item.data)
     results = []
-    broker.deliver("transactions", lambda m: results.append(scorer.handle(m.data)))
+    if batch_size > 1:
+        broker.deliver_batches(
+            "transactions",
+            lambda batch: results.extend(scorer.handle_batch([(m.data, None) for m in batch])),
+            batch_size=batch_size,
+        )
+    else:
+        broker.deliver("transactions", lambda m: results.append(scorer.handle(m.data)))
     alerts = [json.loads(m.data)["trans_num"] for m in broker.drain("alerts")]
     return results, alerts, broker.drain("dead-letter")
 
@@ -115,6 +122,14 @@ def test_stream_matches_offline_scores_exactly_once(setup):
     expected_alerts = {t for t, s in offline.items() if s >= bundle["threshold"]}
     assert set(alerts) == expected_alerts and len(alerts) == len(expected_alerts)
     print(f"\n{len(records)} transactions, {len(alerts)} alerts, max score difference {worst:.2e}")
+
+
+def test_batched_scoring_matches_offline(setup):
+    bundle, records, offline = setup
+    results, alerts, _ = stream(bundle, records, batch_size=100)
+    assert len(results) == len(records)
+    assert max(abs(r.score - offline[r.trans_num]) for r in results) < 1e-6
+    assert set(alerts) == {t for t, s in offline.items() if s >= bundle["threshold"]}
 
 
 def test_duplicates_change_nothing(setup):
